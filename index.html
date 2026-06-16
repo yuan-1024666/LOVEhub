@@ -1,0 +1,385 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>LoveHub 💕 — 画线变爱心</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    background: linear-gradient(135deg, #fce4ec 0%, #f8bbd0 30%, #f48fb1 60%, #fce4ec 100%);
+    min-height: 100vh;
+    display: flex; justify-content: center; align-items: center;
+    font-family: 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+    user-select: none; -webkit-user-select: none;
+    overflow: hidden;
+  }
+  .container {
+    background: #fff; border-radius: 24px; box-shadow: 0 20px 60px rgba(233,30,99,0.2);
+    padding: 20px; display: flex; flex-direction: column; align-items: center;
+    max-width: 95vw;
+  }
+  h1 {
+    color: #e91e63; font-size: 28px; margin-bottom: 4px;
+    text-shadow: 0 2px 4px rgba(233,30,99,0.15);
+  }
+  .subtitle {
+    color: #ad1457; font-size: 13px; margin-bottom: 12px; opacity: 0.8;
+  }
+  canvas {
+    border: 2px solid #f8bbd0; border-radius: 16px; cursor: crosshair;
+    background: #fff; touch-action: none;
+    max-width: 100%; height: auto;
+  }
+  .controls {
+    display: flex; gap: 12px; margin-top: 14px; flex-wrap: wrap; justify-content: center;
+  }
+  button {
+    padding: 10px 22px; border: none; border-radius: 30px;
+    font-size: 14px; font-weight: 600; cursor: pointer;
+    transition: transform 0.15s, box-shadow 0.15s;
+    font-family: inherit;
+  }
+  button:hover { transform: translateY(-2px); box-shadow: 0 6px 20px rgba(0,0,0,0.15); }
+  button:active { transform: translateY(0); }
+  .btn-clear { background: #ffcdd2; color: #c62828; }
+  .btn-morph { background: #f48fb1; color: #fff; }
+  .btn-undo { background: #e0e0e0; color: #616161; }
+  footer { margin-top: 14px; font-size: 12px; color: #ad1457; opacity: 0.6; text-align: center; }
+</style>
+</head>
+<body>
+
+<div class="container">
+  <h1>LoveHub 💕</h1>
+  <p class="subtitle">画一条线 → 3秒后扭成爱心 → 爆开</p>
+  <canvas id="c" width="800" height="550"></canvas>
+  <div class="controls">
+    <button class="btn-clear" onclick="clearAll()">🗑 清空画板</button>
+    <button class="btn-morph" onclick="morphAllNow()">💕 全部变爱心</button>
+    <button class="btn-undo" onclick="undoLast()">↩ 撤销</button>
+  </div>
+  <footer>按住拖动画线 · 松手等待变形 · 用线性代数扭成爱心</footer>
+</div>
+
+<script>
+// ==============================
+// LoveHub HTML5 — Linear Algebra Morph
+// ==============================
+
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+const W = canvas.width, H = canvas.height;
+
+// ---- 爱心模板 (局部坐标) ----
+function heartTemplate() {
+  const pts = [];
+  const n = 40;
+  for (let i = 0; i <= n; i++) {
+    const t = (i / n) * 2 * Math.PI;
+    const x = 16 * Math.pow(Math.sin(t), 3);
+    const y = -(13 * Math.cos(t) - 5 * Math.cos(2*t) - 2 * Math.cos(3*t) - Math.cos(4*t));
+    pts.push([x, y]);
+  }
+  // 归一化
+  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+  for (const [x,y] of pts) {
+    if (x<minX) minX=x; if (x>maxX) maxX=x;
+    if (y<minY) minY=y; if (y>maxY) maxY=y;
+  }
+  const rx = maxX - minX, ry = maxY - minY;
+  const s = Math.max(rx, ry);
+  return pts.map(([x,y]) => [(x - (minX+maxX)/2) / s * 30, (y - (minY+maxY)/2) / s * 30]);
+}
+const HEART_TMPL = heartTemplate();
+
+// ---- 数据结构 ----
+let isDrawing = false;
+let curLine = [];          // 当前绘制的点 [{x,y},...]
+
+// 等待队列: {src:[{x,y}], startTime, handleIndex, morphing:bool, dst:[{x,y}]?, heartScale?}
+let pendingLines = [];
+
+// 飘散粒子: [{x,y,vx,vy,alpha,rot,scl}]
+let particles = [];
+
+// 图形层: 存储每个图形对象的引用用于重绘
+let gfxLayer = []; // {type:'line'|'heart', data, color, alpha?, rot?, scl?}
+
+// ---- 鼠标/触摸事件 ----
+function getPos(e) {
+  const rect = canvas.getBoundingClientRect();
+  const scaleX = W / rect.width;
+  const scaleY = H / rect.height;
+  return {
+    x: (e.clientX - rect.left) * scaleX,
+    y: (e.clientY - rect.top) * scaleY
+  };
+}
+
+canvas.addEventListener('mousedown', e => { e.preventDefault(); startDraw(getPos(e)); });
+canvas.addEventListener('mousemove', e => { e.preventDefault(); moveDraw(getPos(e)); });
+canvas.addEventListener('mouseup', e => { e.preventDefault(); endDraw(); });
+canvas.addEventListener('mouseleave', () => { if (isDrawing) endDraw(); });
+
+canvas.addEventListener('touchstart', e => { e.preventDefault(); startDraw(getPos(e.touches[0])); }, {passive:false});
+canvas.addEventListener('touchmove', e => { e.preventDefault(); moveDraw(getPos(e.touches[0])); }, {passive:false});
+canvas.addEventListener('touchend', e => { e.preventDefault(); endDraw(); });
+
+function startDraw(p) {
+  isDrawing = true;
+  curLine = [{x:p.x, y:p.y}];
+}
+
+function moveDraw(p) {
+  if (!isDrawing) return;
+  const last = curLine[curLine.length-1];
+  const dx = p.x - last.x, dy = p.y - last.y;
+  if (Math.sqrt(dx*dx+dy*dy) > 2) {
+    curLine.push({x:p.x, y:p.y});
+  }
+}
+
+function endDraw() {
+  if (!isDrawing) return;
+  isDrawing = false;
+  if (curLine.length > 4) {
+    pendingLines.push({
+      src: curLine.slice(),
+      startTime: Date.now(),
+      morphing: false,
+      dst: null,
+      heartScale: 0.55,
+      handleIndex: pendingLines.length
+    });
+  }
+  curLine = [];
+}
+
+// ---- 构建目标爱心曲线 ----
+function toMat(pts) {
+  return pts.map(p => [p.x, p.y]);  // N×2
+}
+function fromMat(mat) {
+  return mat.map(([x,y]) => ({x, y}));
+}
+
+function computeHeartTarget(src) {
+  const N = src.length;
+  const tVals = [];
+  for (let i = 0; i < N; i++) tVals.push((i / N) * 2 * Math.PI);
+  // 爱心参数方程
+  const pts = tVals.map(t => {
+    const x = 16 * Math.pow(Math.sin(t), 3);
+    const y = -(13*Math.cos(t) - 5*Math.cos(2*t) - 2*Math.cos(3*t) - Math.cos(4*t));
+    return [x, y];
+  });
+  // 缩放
+  const srcXs = src.map(p=>p.x), srcYs = src.map(p=>p.y);
+  const sxMin=Math.min(...srcXs), sxMax=Math.max(...srcXs);
+  const syMin=Math.min(...srcYs), syMax=Math.max(...srcYs);
+  const srcW = sxMax-sxMin, srcH = syMax-syMin;
+  const hxMin=Math.min(...pts.map(p=>p[0])), hxMax=Math.max(...pts.map(p=>p[0]));
+  const hyMin=Math.min(...pts.map(p=>p[1])), hyMax=Math.max(...pts.map(p=>p[1]));
+  const hW = hxMax-hxMin, hH = hyMax-hyMin;
+  const srcMaxR = Math.max(srcW, srcH);
+  const hMaxR = Math.max(hW, hH);
+  const hScale = hMaxR < 1e-6 ? 0.85 : (srcMaxR / hMaxR * 0.85);
+  // 重心
+  const srcCx = (sxMin+sxMax)/2, srcCy = (syMin+syMax)/2;
+  const hCx = (hxMin+hxMax)/2, hCy = (hyMin+hyMax)/2;
+  return {
+    pts: pts.map(([x,y]) => ({x: (x - hCx)*hScale + srcCx, y: (y - hCy)*hScale + srcCy})),
+    scale: hScale
+  };
+}
+
+// ---- 缓动函数 ----
+function easeInOutCubic(t) {
+  return t*t*(3 - 2*t);
+}
+
+// ---- 主循环 ----
+let lastTime = 0;
+let animFrameId = null;
+
+function loop(ts) {
+  if (!lastTime) lastTime = ts;
+  const dt = Math.min((ts - lastTime) / 1000, 0.1);
+  lastTime = ts;
+
+  const now = Date.now();
+
+  // 1. 检查到期线条
+  for (const line of pendingLines) {
+    if (!line.morphing && (now - line.startTime) >= 3000) {
+      const target = computeHeartTarget(line.src);
+      line.dst = target.pts;
+      line.heartScale = target.scale;
+      line.morphing = true;
+      line.morphStart = now;
+    }
+  }
+
+  // 2. 更新变形中的线条
+  for (let i = pendingLines.length-1; i >= 0; i--) {
+    const line = pendingLines[i];
+    if (!line.morphing) continue;
+    const elapsed = (now - line.morphStart) / 1000;
+    const duration = 1.5;
+    if (elapsed >= duration) {
+      // 变形完成 → 爆炸
+      explode(line);
+      pendingLines.splice(i, 1);
+    }
+  }
+
+  // 3. 更新粒子
+  for (const p of particles) {
+    p.vy += 0.12 * dt * 60;  // 重力(帧率无关)
+    p.x += p.vx * dt * 60;
+    p.y += p.vy * dt * 60;
+    p.alpha -= 1.5 * dt * 60;
+    p.rot += 0.04 * dt * 60;
+  }
+  particles = particles.filter(p => p.alpha > 0);
+
+  // 4. 渲染
+  render();
+  animFrameId = requestAnimationFrame(loop);
+}
+
+function render() {
+  ctx.clearRect(0, 0, W, H);
+
+  // 绘制当前正在画的线条
+  if (curLine.length > 1) {
+    ctx.beginPath();
+    ctx.moveTo(curLine[0].x, curLine[0].y);
+    for (let i=1; i<curLine.length; i++) ctx.lineTo(curLine[i].x, curLine[i].y);
+    ctx.strokeStyle = '#000'; ctx.lineWidth = 3; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+    ctx.stroke();
+  }
+
+  // 绘制 pending 线条
+  for (const line of pendingLines) {
+    if (!line.morphing) {
+      // 静态黑线
+      const pts = line.src;
+      if (pts.length < 2) continue;
+      ctx.beginPath();
+      ctx.moveTo(pts[0].x, pts[0].y);
+      for (let i=1; i<pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
+      ctx.strokeStyle = '#000'; ctx.lineWidth = 3; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+      ctx.stroke();
+    } else {
+      // 变形中的红线
+      const now = Date.now();
+      const elapsed = (now - line.morphStart) / 1000;
+      let lambda = Math.min(elapsed / 1.5, 1);
+      lambda = easeInOutCubic(lambda);
+      const srcM = toMat(line.src);
+      const dstM = toMat(line.dst);
+      const interp = [];
+      for (let i=0; i<srcM.length; i++) {
+        interp.push({
+          x: (1-lambda)*srcM[i][0] + lambda*dstM[i][0],
+          y: (1-lambda)*srcM[i][1] + lambda*dstM[i][1]
+        });
+      }
+      ctx.beginPath();
+      ctx.moveTo(interp[0].x, interp[0].y);
+      for (let i=1; i<interp.length; i++) ctx.lineTo(interp[i].x, interp[i].y);
+      ctx.strokeStyle = '#e91e63'; ctx.lineWidth = 2.5 + 2*(1-lambda);
+      ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+      ctx.stroke();
+    }
+  }
+
+  // 绘制飘散粒子
+  for (const p of particles) {
+    const alpha = Math.max(0, Math.min(1, p.alpha / 255));
+    if (alpha < 0.01) continue;
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.fillStyle = '#e91e63';
+    ctx.translate(p.x, p.y);
+    ctx.rotate(p.rot);
+    ctx.scale(p.scl, p.scl);
+    ctx.beginPath();
+    if (HEART_TMPL.length > 0) {
+      ctx.moveTo(HEART_TMPL[0][0], HEART_TMPL[0][1]);
+      for (let i=1; i<HEART_TMPL.length; i++) {
+        ctx.lineTo(HEART_TMPL[i][0], HEART_TMPL[i][1]);
+      }
+    }
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+  }
+}
+
+function explode(line) {
+  const dst = line.dst;
+  const M = Math.min(25, dst.length);
+  for (let j=0; j<M; j++) {
+    const idx = Math.round(j / M * (dst.length-1));
+    const pt = dst[idx];
+    const angle = Math.random() * 2 * Math.PI;
+    const speed = Math.random() * 2.5 + 1;
+    particles.push({
+      x: pt.x, y: pt.y,
+      vx: speed * Math.cos(angle),
+      vy: speed * Math.sin(angle),
+      alpha: 255,
+      rot: Math.random() * 2 * Math.PI,
+      scl: Math.random() * 0.3 + 0.5
+    });
+  }
+}
+
+// ---- 按钮 ----
+function clearAll() {
+  pendingLines = [];
+  particles = [];
+  curLine = [];
+}
+
+function morphAllNow() {
+  const now = Date.now();
+  for (const line of pendingLines) {
+    if (!line.morphing) {
+      line.startTime = 0; // 立即触发
+    }
+  }
+}
+
+function undoLast() {
+  // 撤销最后一条未变形的线
+  for (let i = pendingLines.length-1; i >= 0; i--) {
+    if (!pendingLines[i].morphing) {
+      pendingLines.splice(i, 1);
+      return;
+    }
+  }
+  // 如果都在变形中，清除最后一个粒子组（近似撤销）
+  if (particles.length > 0) {
+    particles.splice(Math.max(0, particles.length-25), 25);
+  }
+}
+
+// ---- 启动 ----
+animFrameId = requestAnimationFrame(loop);
+
+// ---- 响应窗口大小变化 ----
+function resizeCanvas() {
+  const container = canvas.parentElement;
+  const maxW = Math.min(container.clientWidth - 40, 800);
+  canvas.style.width = maxW + 'px';
+  canvas.style.height = (maxW * H/W) + 'px';
+}
+window.addEventListener('resize', resizeCanvas);
+resizeCanvas();
+</script>
+</body>
+</html>
